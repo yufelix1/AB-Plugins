@@ -232,6 +232,7 @@ test.*
 # Local agent workspace (worktrees, session state) and task notes
 /.claude/
 /tasks/
+/.agents/
 
 # Local dev environment (scripts/dev.sh) and design-tool state
 .dev/
