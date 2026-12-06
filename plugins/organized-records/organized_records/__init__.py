@@ -25,13 +25,13 @@ class Options(BaseModel):
     api_base_url: str = Field(
         DEFAULT_API_BASE_URL,
         title="AutoBangumi API 地址",
-        description=f"AutoBangumi API 基础地址",
+        description=f"http://127.0.0.1:7892/api/v1 默认即可",
     )
     api_token: str = secret_field(
         ...,
         min_length=1,
         title="AutoBangumi API 令牌",
-        description="必填，使用 scope=api 的令牌。",
+        description="必填，使用 scope=api 的令牌",
     )
 
     @field_validator("api_base_url")
