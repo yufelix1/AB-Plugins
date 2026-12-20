@@ -110,7 +110,7 @@ class OrganizedRecords(Plugin[Options]):
                     rss_id INTEGER,
                     torrent_hash TEXT NOT NULL,
                     downloader_id TEXT NOT NULL,
-                    status INTEGER NOT NULL DEFAULT 0 CHECK (status IN (0, 1)),
+                    status INTEGER NOT NULL DEFAULT 0 CHECK (status IN (0, 1, 2)),
                     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
