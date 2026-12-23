@@ -63,6 +63,12 @@ class Options(BaseModel):
         return cleaned
 
 
+def _error_reason(exc: Exception) -> str:
+    if isinstance(exc, httpx2.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
+
+
 def bangumi_name_from_path(path: str) -> str | None:
     path_cls = PureWindowsPath if _WINDOWS_PATH_RE.match(path) else PurePosixPath
     for parent in path_cls(path).parents:
@@ -127,21 +133,18 @@ class OrganizedRecords(Plugin[Options]):
         if not self._db_initialized or not self.database_path.exists():
             self.initialize()
 
+    def _api_client(self) -> httpx2.AsyncClient:
+        return self.client_factory(
+            base_url=f"{self.config.api_base_url.rstrip('/')}/",
+            headers={"Authorization": f"Bearer {self.config.api_token}"},
+            follow_redirects=False,
+            trust_env=False,
+        )
+
     async def resolve_rss_id(self, bangumi_id: int) -> int | None:
         """通过 AutoBangumi API 根据番剧 ID 解析对应的 rss_id。"""
-        base_url = f"{self.config.api_base_url.rstrip('/')}/"
-        headers = {"Authorization": f"Bearer {self.config.api_token}"}
-
         try:
-            async with (
-                asyncio.timeout(10),
-                self.client_factory(
-                    base_url=base_url,
-                    headers=headers,
-                    follow_redirects=False,
-                    trust_env=False,
-                ) as client,
-            ):
+            async with asyncio.timeout(10), self._api_client() as client:
                 bangumi_resp = await client.get(f"bangumi/get/{bangumi_id}")
                 bangumi_data = bangumi_resp.raise_for_status().json()
                 if not isinstance(bangumi_data, dict):
@@ -165,15 +168,59 @@ class OrganizedRecords(Plugin[Options]):
             TimeoutError,
             TypeError,
         ) as exc:
-            reason = (
-                f"HTTP {exc.response.status_code}"
-                if isinstance(exc, httpx2.HTTPStatusError)
-                else type(exc).__name__
-            )
             self.ctx.log.warning(
-                "番剧 ID=%s：rss_id 查询失败（%s）", bangumi_id, reason
+                "番剧 ID=%s：rss_id 查询失败（%s）", bangumi_id, _error_reason(exc)
             )
         return None
+
+    async def fetch_bangumi_ids(self) -> set[int] | None:
+        """获取 AutoBangumi 现有的全部番剧 ID；结果不可信时返回 None。"""
+        try:
+            async with asyncio.timeout(10), self._api_client() as client:
+                resp = await client.get("bangumi/get/all")
+                items = resp.raise_for_status().json()
+        except (httpx2.HTTPError, httpx2.InvalidURL, ValueError, TimeoutError) as exc:
+            self.ctx.log.warning("番剧列表查询失败（%s），跳过对账", _error_reason(exc))
+            return None
+        # 对账会删除数据：列表为空或任一条目缺少有效 ID 时宁可不删
+        if (
+            not isinstance(items, list)
+            or not items
+            or not all(isinstance(i, dict) and type(i.get("id")) is int for i in items)
+        ):
+            self.ctx.log.warning("番剧列表为空或格式异常，跳过对账")
+            return None
+        return {item["id"] for item in items}
+
+    def recorded_bangumi_ids(self) -> set[int]:
+        self._ensure_initialized()
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT DISTINCT bangumi_id FROM organized_files")
+            return {row[0] for row in rows}
+
+    def delete_bangumi_records(self, bangumi_ids: set[int]) -> int:
+        """删除指定番剧的全部整理记录，返回删除行数。"""
+        with closing(self.connect()) as db, db:
+            cursor = db.executemany(
+                "DELETE FROM organized_files WHERE bangumi_id = ?",
+                [(bangumi_id,) for bangumi_id in sorted(bangumi_ids)],
+            )
+            return cursor.rowcount
+
+    async def reconcile(self) -> None:
+        """删除 AutoBangumi 中已不存在的番剧的整理记录。"""
+        # 先取库内 ID 再请求 API，避免误删请求期间新增番剧的记录
+        recorded = await asyncio.to_thread(self.recorded_bangumi_ids)
+        existing = await self.fetch_bangumi_ids()
+        if existing is None:
+            return
+        stale = recorded - existing
+        if not stale:
+            return
+        deleted = await asyncio.to_thread(self.delete_bangumi_records, stale)
+        self.ctx.log.info(
+            "对账：番剧 ID %s 已不存在，删除 %d 条整理记录", sorted(stale), deleted
+        )
 
     def filter_new_files(
         self, files: tuple[OrganizedFile, ...]
@@ -237,6 +284,7 @@ class OrganizedRecords(Plugin[Options]):
         if not new_files:
             return
         rss_id = await self.resolve_rss_id(event.bangumi_id)
+        await self.reconcile()
         inserted = await asyncio.to_thread(
             self.save_event, replace(event, files=new_files), rss_id
         )
